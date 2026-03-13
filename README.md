@@ -4,7 +4,7 @@
 [![Flutter](https://img.shields.io/badge/Flutter-3.x-blue?logo=flutter)](https://flutter.dev)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-小智语音助手的 Flutter iOS 客户端，支持语音对话、文字输入、语音回复开关等功能。
+小智语音助手的 Flutter Android 客户端，支持语音对话、文字输入、语音回复开关等功能。
 
 ## 特性
 
@@ -18,7 +18,7 @@
 ## 架构
 
 ```
-App (Flutter) → 小智 Server (NAS, ASR/TTS)
+App (Android) → 小智 Server (NAS, ASR/TTS)
                       ↓
               OpenClaw Adapter (协议转换)
                       ↓
@@ -30,8 +30,8 @@ App (Flutter) → 小智 Server (NAS, ASR/TTS)
 ### 环境要求
 
 - Flutter 3.x
-- Xcode 15+
-- iOS 13+
+- Android Studio
+- Android 5.0+ (API 21+)
 
 ### 安装依赖
 
@@ -39,13 +39,26 @@ App (Flutter) → 小智 Server (NAS, ASR/TTS)
 flutter pub get
 ```
 
+### 编译 APK
+
+```bash
+# Debug APK
+flutter build apk --debug
+
+# Release APK
+flutter build apk --release
+
+# 输出位置
+# build/app/outputs/flutter-apk/app-release.apk
+```
+
 ### 运行
 
 ```bash
-# iOS 模拟器
+# Android 模拟器
 flutter run
 
-# 真机（需要配置签名）
+# 真机
 flutter run -d <device-id>
 ```
 
