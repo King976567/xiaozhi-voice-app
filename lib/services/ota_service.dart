@@ -1,7 +1,7 @@
 import 'dart:convert';
+import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:uuid/uuid.dart';
 
 /// OTA response data.
 class OtaResult {
@@ -43,17 +43,27 @@ class OtaService {
   String? get deviceId => _deviceId;
   String? get clientId => _clientId;
 
+  /// Generate a random MAC address (locally administered, unicast).
+  static String _generateMac() {
+    final rng = Random.secure();
+    final bytes = List.generate(6, (_) => rng.nextInt(256));
+    // Set locally administered bit, clear multicast bit
+    bytes[0] = (bytes[0] | 0x02) & 0xFE;
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(':');
+  }
+
   Future<void> _ensureIds() async {
     if (_deviceId != null && _clientId != null) return;
     final prefs = await SharedPreferences.getInstance();
     _deviceId = prefs.getString('device_id');
-    if (_deviceId == null) {
-      _deviceId = const Uuid().v4();
+    if (_deviceId == null || !_deviceId!.contains(':')) {
+      // Generate MAC-format device ID (server requires this format)
+      _deviceId = _generateMac();
       await prefs.setString('device_id', _deviceId!);
     }
     _clientId = prefs.getString('client_id');
-    if (_clientId == null) {
-      _clientId = const Uuid().v4();
+    if (_clientId == null || !_clientId!.contains(':')) {
+      _clientId = _generateMac();
       await prefs.setString('client_id', _clientId!);
     }
   }

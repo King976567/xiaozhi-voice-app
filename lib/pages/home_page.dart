@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -42,6 +41,7 @@ class _HomePageState extends State<HomePage>
   bool _isMuted = false;
   bool _isButtonPressed = false;
   double _energy = 0;
+  DateTime? _lastEnergyUpdate;
 
   // Continuous mode VAD
   bool _utteranceStarted = false;
@@ -56,6 +56,7 @@ class _HomePageState extends State<HomePage>
   late AnimationController _pulseController;
   final ScrollController _scrollController = ScrollController();
   StreamSubscription? _pcmSub;
+  Timer? _idleTimer;
 
   @override
   void initState() {
@@ -206,7 +207,7 @@ class _HomePageState extends State<HomePage>
 
   @override
   void onLlmEmotion(String emotion, String text) {
-    if (text.isNotEmpty && mounted) _addMessage('assistant', text);
+    // Skip: message will be added via onTtsStateChanged(sentence_start)
   }
 
   @override
@@ -232,7 +233,11 @@ class _HomePageState extends State<HomePage>
     try {
       _audio.onEncodedFrame = _onContinuousEncodedFrame;
       _audio.onRawEnergy = (e) {
-        if (mounted) setState(() => _energy = e);
+        final now = DateTime.now();
+        if (_lastEnergyUpdate == null || now.difference(_lastEnergyUpdate!).inMilliseconds > 100) {
+          _lastEnergyUpdate = now;
+          if (mounted) setState(() => _energy = e);
+        }
         _handleVadEnergy(e);
       };
       _utteranceStarted = false;
@@ -260,6 +265,7 @@ class _HomePageState extends State<HomePage>
           _protocol?.sendAudioData(frame);
         }
         _preBuffer.clear();
+        _resetIdleTimer();
       }
     } else if (_utteranceStarted) {
       _silenceStart ??= now;
@@ -268,12 +274,23 @@ class _HomePageState extends State<HomePage>
         _speechStart = null;
         _silenceStart = null;
         _protocol?.sendListenStop();
+        _resetIdleTimer();
       }
     }
   }
 
+  void _resetIdleTimer() {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(const Duration(seconds: 30), () {
+      if (_isRecording && !_utteranceStarted && _mode == VoiceMode.continuous) {
+        _stopContinuousListening();
+      }
+    });
+  }
+
   Future<void> _stopContinuousListening() async {
     if (!_isRecording) return;
+    _idleTimer?.cancel();
     if (_utteranceStarted) {
       _utteranceStarted = false;
       _protocol?.sendListenStop();
@@ -287,8 +304,8 @@ class _HomePageState extends State<HomePage>
     if (_utteranceStarted && !_isMuted) {
       _protocol?.sendAudioData(opusFrame);
     } else {
+      if (_preBuffer.length >= _preBufferMaxFrames) _preBuffer.removeAt(0);
       _preBuffer.add(opusFrame);
-      if (_preBuffer.length > _preBufferMaxFrames) _preBuffer.removeAt(0);
     }
   }
 
@@ -606,69 +623,82 @@ class _HomePageState extends State<HomePage>
 
   Widget _buildContinuousButton() {
     final color = _stateColor();
+    final shouldAnimate = (_isRecording && !_isMuted && _utteranceStarted) || _isTtsSpeaking;
     return GestureDetector(
       onTap: () {
         if (_isTtsSpeaking) { _abort(); }
         else { _toggleMute(); }
       },
-      child: AnimatedBuilder(
-        animation: _pulseController,
-        builder: (ctx, _) {
-          final isActive = _isRecording && !_isMuted && _utteranceStarted;
-          final scale = isActive ? 1.0 + _pulseController.value * 0.08 : 1.0;
-          return Transform.scale(
-            scale: scale,
-            child: Container(
-              width: 96, height: 96,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: _isMuted ? Colors.grey[800] : color,
-                boxShadow: [BoxShadow(
-                  color: (_isMuted ? Colors.grey : color).withOpacity(0.35),
-                  blurRadius: 24, spreadRadius: 4,
-                )],
-              ),
-              child: Icon(
-                _isTtsSpeaking ? Icons.stop : (_isMuted ? Icons.mic_off : _stateIcon()),
-                color: Colors.white, size: 40),
-            ),
-          );
-        },
+      child: shouldAnimate
+          ? AnimatedBuilder(
+              animation: _pulseController,
+              builder: (ctx, _) {
+                final scale = 1.0 + _pulseController.value * 0.08;
+                return Transform.scale(
+                  scale: scale,
+                  child: _buildButtonContainer(color),
+                );
+              },
+            )
+          : _buildButtonContainer(color),
+    );
+  }
+
+  Widget _buildButtonContainer(Color color) {
+    return Container(
+      width: 96, height: 96,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: _isMuted ? Colors.grey[800] : color,
+        boxShadow: [BoxShadow(
+          color: (_isMuted ? Colors.grey : color).withOpacity(0.35),
+          blurRadius: 24, spreadRadius: 4,
+        )],
       ),
+      child: Icon(
+        _isTtsSpeaking ? Icons.stop : (_isMuted ? Icons.mic_off : _stateIcon()),
+        color: Colors.white, size: 40),
     );
   }
 
   Widget _buildPushToTalkButton() {
     final isActive = _isButtonPressed || _isRecording;
     final color = isActive ? Colors.red[600]! : _stateColor();
+    final shouldAnimate = isActive || _isTtsSpeaking;
     return GestureDetector(
       onTapDown: _isTtsSpeaking ? null : (_) => _onButtonDown(),
       onTapUp: (_) => _onButtonUp(),
       onTapCancel: () => _onButtonUp(),
       onTap: _isTtsSpeaking ? _abort : null,
-      child: AnimatedBuilder(
-        animation: _pulseController,
-        builder: (ctx, _) {
-          final scale = isActive ? 1.0 + _pulseController.value * 0.08 : 1.0;
-          return Transform.scale(
-            scale: scale,
-            child: Container(
-              width: 96, height: 96,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: _isTtsSpeaking ? Colors.green[600] : color,
-                boxShadow: [BoxShadow(
-                  color: (_isTtsSpeaking ? Colors.green[600]! : color).withOpacity(0.45),
-                  blurRadius: 24, spreadRadius: 4,
-                )],
-              ),
-              child: Icon(
-                _isTtsSpeaking ? Icons.stop : (isActive ? Icons.mic : Icons.mic_none),
-                color: Colors.white, size: 40),
-            ),
-          );
-        },
+      child: shouldAnimate
+          ? AnimatedBuilder(
+              animation: _pulseController,
+              builder: (ctx, _) {
+                final scale = 1.0 + _pulseController.value * 0.08;
+                return Transform.scale(
+                  scale: scale,
+                  child: _buildPttContainer(color, isActive),
+                );
+              },
+            )
+          : _buildPttContainer(color, isActive),
+    );
+  }
+
+  Widget _buildPttContainer(Color color, bool isActive) {
+    return Container(
+      width: 96, height: 96,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: _isTtsSpeaking ? Colors.green[600] : color,
+        boxShadow: [BoxShadow(
+          color: (_isTtsSpeaking ? Colors.green[600]! : color).withOpacity(0.45),
+          blurRadius: 24, spreadRadius: 4,
+        )],
       ),
+      child: Icon(
+        _isTtsSpeaking ? Icons.stop : (isActive ? Icons.mic : Icons.mic_none),
+        color: Colors.white, size: 40),
     );
   }
 
@@ -678,6 +708,7 @@ class _HomePageState extends State<HomePage>
     _scrollController.dispose();
     _textController.dispose();
     _pcmSub?.cancel();
+    _idleTimer?.cancel();
     _audio.dispose();
     _pcmPlayer.dispose();
     _protocol?.dispose();
