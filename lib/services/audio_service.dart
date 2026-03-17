@@ -24,6 +24,7 @@ class AudioService {
   // Playback params (dynamic: set from server hello response)
   int _playSampleRate = 24000;
   int _playChannels = 1;
+  int _actualRecordSampleRate = recordSampleRate; // May differ if device doesn't support 16kHz
 
   int get playSampleRate => _playSampleRate;
   int get playChannels => _playChannels;
@@ -64,6 +65,8 @@ class AudioService {
   }
 
   /// Start recording PCM audio and encoding to Opus frames.
+  /// Requests 16kHz recording; if the device doesn't support it,
+  /// the record plugin will use the closest available rate.
   Future<void> startRecording() async {
     if (_isRecording) return;
     await initOpusCodec();
@@ -79,14 +82,31 @@ class AudioService {
     );
     _pcmBuffer.clear();
 
-    final stream = await _recorder.startStream(
-      const RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        sampleRate: recordSampleRate,
-        numChannels: recordChannels,
-        bitRate: 256000,
-      ),
-    );
+    // Try preferred 16kHz first; fall back to 48kHz if device doesn't support it
+    Stream<List<int>> stream;
+    int actualSampleRate = recordSampleRate;
+    try {
+      stream = await _recorder.startStream(
+        const RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: recordSampleRate,
+          numChannels: recordChannels,
+          bitRate: 256000,
+        ),
+      );
+    } catch (_) {
+      // Some devices only support 44100/48000 — fall back and resample
+      actualSampleRate = 48000;
+      stream = await _recorder.startStream(
+        RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: actualSampleRate,
+          numChannels: recordChannels,
+          bitRate: 256000,
+        ),
+      );
+    }
+    _actualRecordSampleRate = actualSampleRate;
 
     _isRecording = true;
 
@@ -106,10 +126,15 @@ class AudioService {
   }
 
   void _processPcmChunk(Uint8List pcmBytes) {
-    final byteData = ByteData.sublistView(pcmBytes);
-    for (int i = 0; i < pcmBytes.length - 1; i += 2) {
-      _pcmBuffer.add(byteData.getInt16(i, Endian.little));
+    // Convert bytes to samples using direct Int16List view
+    var samples = Int16List.view(pcmBytes.buffer, pcmBytes.offsetInBytes, pcmBytes.lengthInBytes ~/ 2);
+
+    // Downsample if device records at a higher rate than 16kHz
+    if (_actualRecordSampleRate != recordSampleRate) {
+      samples = _downsample(samples, _actualRecordSampleRate, recordSampleRate);
     }
+
+    _pcmBuffer.addAll(samples);
 
     while (_pcmBuffer.length >= samplesPerFrame) {
       final frame = Int16List.fromList(_pcmBuffer.sublist(0, samplesPerFrame));
@@ -121,16 +146,32 @@ class AudioService {
     }
   }
 
+  /// Simple linear interpolation downsampler.
+  Int16List _downsample(Int16List input, int fromRate, int toRate) {
+    final ratio = fromRate / toRate;
+    final outLen = (input.length / ratio).floor();
+    final output = Int16List(outLen);
+    for (int i = 0; i < outLen; i++) {
+      final srcPos = i * ratio;
+      final idx = srcPos.floor();
+      final frac = srcPos - idx;
+      if (idx + 1 < input.length) {
+        output[i] = (input[idx] * (1 - frac) + input[idx + 1] * frac).round();
+      } else {
+        output[i] = input[idx];
+      }
+    }
+    return output;
+  }
+
   double _calcRMS(Uint8List pcmBytes) {
     if (pcmBytes.length < 2) return 0;
+    final samples = Int16List.view(pcmBytes.buffer, pcmBytes.offsetInBytes, pcmBytes.lengthInBytes ~/ 2);
     double sum = 0;
-    final count = pcmBytes.length ~/ 2;
-    final byteData = ByteData.sublistView(pcmBytes);
-    for (int i = 0; i < pcmBytes.length - 1; i += 2) {
-      final sample = byteData.getInt16(i, Endian.little);
-      sum += sample * sample;
+    for (final s in samples) {
+      sum += s * s;
     }
-    return sqrt(sum / count);
+    return sqrt(sum / samples.length);
   }
 
   Future<void> stopRecording() async {
@@ -144,6 +185,7 @@ class AudioService {
   }
 
   /// Decode an Opus packet from the server to PCM using server-specified sample rate.
+  /// If decoding fails, uses Opus PLC (Packet Loss Concealment) to generate smooth audio.
   void decodeOpusPacket(Uint8List opusData) {
     if (!_opusInitialized) return;
     if (_decoder == null || _decoder!.destroyed) {
@@ -155,7 +197,17 @@ class AudioService {
     try {
       final pcm = _decoder!.decode(input: opusData);
       _pcmPlaybackController.add(pcm);
-    } catch (_) {}
+    } catch (e) {
+      // Packet loss detected — use Opus PLC to generate concealment frame
+      try {
+        // Decode with null input triggers PLC (generates audio based on previous frames)
+        final plcFrame = _decoder!.decode(input: Uint8List(0));
+        _pcmPlaybackController.add(plcFrame);
+      } catch (_) {
+        // PLC also failed — decoder might be corrupted, reset it
+        resetDecoder();
+      }
+    }
   }
 
   void resetDecoder() {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../services/chat_database.dart';
 
 enum VoiceMode { continuous, pushToTalk }
 
@@ -15,8 +16,6 @@ class _SettingsPageState extends State<SettingsPage> {
   final _otaPortController = TextEditingController();
   final _wsPortController = TextEditingController();
   VoiceMode _mode = VoiceMode.continuous;
-  int _silenceMs = 800;
-  double _energyThreshold = 300.0;
   String _deviceId = '';
   bool _showAdvanced = false;
 
@@ -34,8 +33,6 @@ class _SettingsPageState extends State<SettingsPage> {
       _wsPortController.text = (prefs.getInt('ws_port') ?? 8000).toString();
       final modeStr = prefs.getString('voice_mode') ?? 'continuous';
       _mode = modeStr == 'pushToTalk' ? VoiceMode.pushToTalk : VoiceMode.continuous;
-      _silenceMs = prefs.getInt('silence_ms') ?? 800;
-      _energyThreshold = prefs.getDouble('energy_threshold') ?? 300.0;
       _deviceId = prefs.getString('device_id') ?? '未生成';
     });
   }
@@ -46,8 +43,6 @@ class _SettingsPageState extends State<SettingsPage> {
     await prefs.setInt('ota_port', int.tryParse(_otaPortController.text.trim()) ?? 8002);
     await prefs.setInt('ws_port', int.tryParse(_wsPortController.text.trim()) ?? 8000);
     await prefs.setString('voice_mode', _mode == VoiceMode.continuous ? 'continuous' : 'pushToTalk');
-    await prefs.setInt('silence_ms', _silenceMs);
-    await prefs.setDouble('energy_threshold', _energyThreshold);
 
     // Migrate: remove old server_url key
     await prefs.remove('server_url');
@@ -147,52 +142,33 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: const Text('自动检测说话，免按键（类似小爱同学）'),
             value: VoiceMode.continuous,
             groupValue: _mode,
-            onChanged: (v) => setState(() => _mode = v!),
+            onChanged: (v) { if (v != null) setState(() => _mode = v); },
           ),
-
           RadioListTile<VoiceMode>(
             title: const Text('🎙️ 按住说话模式'),
             subtitle: const Text('按住按钮录音，松开发送（安全模式）'),
             value: VoiceMode.pushToTalk,
             groupValue: _mode,
-            onChanged: (v) => setState(() => _mode = v!),
+            onChanged: (v) { if (v != null) setState(() => _mode = v); },
           ),
 
           if (_mode == VoiceMode.continuous) ...[
-            const SizedBox(height: 24),
-            const Divider(),
-            const SizedBox(height: 16),
-            const Text('VAD 参数（连续模式）', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 16),
-
-            Text('静音判定时间：${_silenceMs}ms', style: const TextStyle(fontSize: 14)),
-            Slider(
-              value: _silenceMs.toDouble(),
-              min: 500,
-              max: 1500,
-              divisions: 10,
-              label: '${_silenceMs}ms',
-              onChanged: (v) => setState(() => _silenceMs = v.toInt()),
-            ),
-            const Text(
-              '停止说话后多久自动发送（推荐 800ms）',
-              style: TextStyle(color: Colors.grey, fontSize: 11),
-            ),
-
-            const SizedBox(height: 16),
-
-            Text('能量阈值：${_energyThreshold.toInt()}', style: const TextStyle(fontSize: 14)),
-            Slider(
-              value: _energyThreshold,
-              min: 100,
-              max: 800,
-              divisions: 14,
-              label: _energyThreshold.toInt().toString(),
-              onChanged: (v) => setState(() => _energyThreshold = v),
-            ),
-            const Text(
-              '声音检测灵敏度（低灵敏 100 / 中 300 / 高 600）',
-              style: TextStyle(color: Colors.grey, fontSize: 11),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.blue.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.blue.withValues(alpha: 0.3)),
+              ),
+              child: const Row(children: [
+                Icon(Icons.info_outline, color: Colors.blue, size: 18),
+                SizedBox(width: 8),
+                Expanded(child: Text(
+                  '连续模式下，语音活动检测由服务端处理，无需手动调整参数',
+                  style: TextStyle(color: Colors.blue, fontSize: 12),
+                )),
+              ]),
             ),
           ],
 
@@ -209,6 +185,19 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
 
           const SizedBox(height: 32),
+          const Divider(),
+          const SizedBox(height: 16),
+
+          const Text('数据管理', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 12),
+          ListTile(
+            leading: const Icon(Icons.delete_outline, color: Colors.red),
+            title: const Text('清空聊天记录'),
+            subtitle: const Text('删除所有本地聊天记录', style: TextStyle(fontSize: 12)),
+            onTap: () => _confirmClearChat(),
+          ),
+
+          const SizedBox(height: 32),
           SizedBox(
             width: double.infinity,
             child: ElevatedButton(
@@ -218,6 +207,30 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Future<void> _confirmClearChat() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空聊天记录'),
+        content: const Text('确定要删除所有聊天记录吗？此操作不可恢复。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await ChatDatabase.clear();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('聊天记录已清空')),
     );
   }
 

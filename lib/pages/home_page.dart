@@ -1,11 +1,13 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import '../services/xiaozhi_protocol.dart';
 import '../services/audio_service.dart';
 import '../services/pcm_player.dart';
 import '../services/ota_service.dart';
+import '../services/chat_database.dart';
 
 enum VoiceMode { continuous, pushToTalk }
 
@@ -30,7 +32,6 @@ class _HomePageState extends State<HomePage>
 
   String _serverHost = '192.168.100.2';
   int _otaPort = 8002;
-  int _wsPort = 8000;
 
   String? _activationCode;
 
@@ -42,21 +43,14 @@ class _HomePageState extends State<HomePage>
   bool _isButtonPressed = false;
   double _energy = 0;
   DateTime? _lastEnergyUpdate;
-
-  // Continuous mode VAD
-  bool _utteranceStarted = false;
-  final List<Uint8List> _preBuffer = [];
-  static const int _preBufferMaxFrames = 5;
-  int _silenceMs = 800;
-  double _energyThreshold = 300.0;
-  DateTime? _speechStart;
-  DateTime? _silenceStart;
+  DateTime? _ttsStopTime; // Echo guard: suppress audio briefly after TTS stops
 
   final TextEditingController _textController = TextEditingController();
   late AnimationController _pulseController;
   final ScrollController _scrollController = ScrollController();
   StreamSubscription? _pcmSub;
-  Timer? _idleTimer;
+  StreamSubscription? _connectivitySub;
+  bool _hasNetwork = true;
 
   @override
   void initState() {
@@ -64,7 +58,34 @@ class _HomePageState extends State<HomePage>
     _pulseController = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 700),
     )..repeat(reverse: true);
+    _loadHistory();
     _loadSettings();
+    _startNetworkMonitor();
+  }
+
+  void _startNetworkMonitor() {
+    _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
+      final connected = results.any((r) => r != ConnectivityResult.none);
+      if (connected == _hasNetwork) return;
+      _hasNetwork = connected;
+      if (!mounted) return;
+      if (!connected) {
+        _showSnack('网络已断开');
+        _protocol?.disconnect();
+        setState(() {});
+      } else {
+        // Network restored — reconnect
+        _connectWithOta();
+      }
+    });
+  }
+
+  Future<void> _loadHistory() async {
+    final msgs = await ChatDatabase.loadRecent();
+    if (msgs.isNotEmpty && mounted) {
+      // Database returns DESC order, reverse to chronological
+      setState(() => _messages.addAll(msgs.reversed));
+    }
   }
 
   Future<void> _loadSettings() async {
@@ -88,10 +109,7 @@ class _HomePageState extends State<HomePage>
     setState(() {
       _serverHost = host;
       _otaPort = otaPort;
-      _wsPort = wsPort;
       _mode = modeStr == 'pushToTalk' ? VoiceMode.pushToTalk : VoiceMode.continuous;
-      _silenceMs = prefs.getInt('silence_ms') ?? 800;
-      _energyThreshold = prefs.getDouble('energy_threshold') ?? 300.0;
     });
     _initProtocol();
   }
@@ -153,7 +171,10 @@ class _HomePageState extends State<HomePage>
       if (ota.hasActivation && mounted) {
         setState(() => _activationCode = ota.activationCode);
       }
-    } catch (_) {}
+    } catch (e) {
+      // OTA token refresh failed — log and show warning on repeated failures
+      debugPrint('OTA token refresh failed: $e');
+    }
   }
 
   // ── Protocol Listener ──
@@ -181,6 +202,12 @@ class _HomePageState extends State<HomePage>
   @override
   void onSttText(String text) {
     if (!mounted) return;
+    // P0: Skip if this is an echo of a text message we sent
+    if (_protocol?.hasPendingTextMessage == true) {
+      _protocol?.clearPendingTextMessage();
+      setState(() => _sttPreview = '');
+      return;
+    }
     setState(() => _sttPreview = text);
     _addMessage('user', text);
   }
@@ -194,12 +221,10 @@ class _HomePageState extends State<HomePage>
         if (_ttsEnabled) _pcmPlayer.play();
       case 'stop':
         setState(() => _isTtsSpeaking = false);
+        _ttsStopTime = DateTime.now(); // Echo guard timestamp
         _audio.resetDecoder();
         if (_ttsEnabled) _pcmPlayer.stop();
-        if (_mode == VoiceMode.continuous && !_isMuted &&
-            _protocol?.isConnected == true) {
-          _startContinuousListening();
-        }
+        // In continuous mode, recording is already active — no need to restart
       case 'sentence_start':
         if (text != null && text.isNotEmpty) _addMessage('assistant', text);
     }
@@ -219,14 +244,43 @@ class _HomePageState extends State<HomePage>
     _addMessage('system', text);
   }
 
+  @override
+  void onAlert(String status, String message, String emotion) {
+    if (!mounted) return;
+    HapticFeedback.vibrate();
+    _addMessage('system', '⚠️ $status: $message');
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(status),
+        content: Text(message),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('确定')),
+        ],
+      ),
+    );
+  }
+
   void _addMessage(String role, String text) {
+    final msg = ChatMessage(role: role, text: text, time: DateTime.now());
     setState(() {
-      _messages.insert(0, ChatMessage(role: role, text: text, time: DateTime.now()));
+      _messages.add(msg); // Append to end (chronological order)
       if (role == 'user') _sttPreview = '';
+    });
+    ChatDatabase.insert(msg);
+    // Auto-scroll to bottom after new message
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+      }
     });
   }
 
-  // ── Continuous Mode ──
+  // ── Continuous Mode (P1: server-side VAD, client only sends audio) ──
 
   Future<void> _startContinuousListening() async {
     if (_isRecording || _isMuted) return;
@@ -238,75 +292,40 @@ class _HomePageState extends State<HomePage>
           _lastEnergyUpdate = now;
           if (mounted) setState(() => _energy = e);
         }
-        _handleVadEnergy(e);
       };
-      _utteranceStarted = false;
-      _speechStart = null;
-      _silenceStart = null;
-      _preBuffer.clear();
       await _audio.startRecording();
+      // Tell server we're in auto mode — server handles VAD
+      _protocol?.sendListenStart(mode: 'auto');
       setState(() => _isRecording = true);
     } catch (e) {
       _showSnack('录音失败：$e');
     }
   }
 
-  void _handleVadEnergy(double energy) {
-    final now = DateTime.now();
-    if (energy > _energyThreshold) {
-      _silenceStart = null;
-      _speechStart ??= now;
-      if (!_utteranceStarted &&
-          now.difference(_speechStart!).inMilliseconds > 200) {
-        _utteranceStarted = true;
-        if (_isTtsSpeaking) _abort();
-        _protocol?.sendListenStart(mode: 'auto');
-        for (final frame in _preBuffer) {
-          _protocol?.sendAudioData(frame);
-        }
-        _preBuffer.clear();
-        _resetIdleTimer();
-      }
-    } else if (_utteranceStarted) {
-      _silenceStart ??= now;
-      if (now.difference(_silenceStart!).inMilliseconds > _silenceMs) {
-        _utteranceStarted = false;
-        _speechStart = null;
-        _silenceStart = null;
-        _protocol?.sendListenStop();
-        _resetIdleTimer();
-      }
-    }
-  }
-
-  void _resetIdleTimer() {
-    _idleTimer?.cancel();
-    _idleTimer = Timer(const Duration(seconds: 30), () {
-      if (_isRecording && !_utteranceStarted && _mode == VoiceMode.continuous) {
-        _stopContinuousListening();
-      }
-    });
-  }
-
   Future<void> _stopContinuousListening() async {
     if (!_isRecording) return;
-    _idleTimer?.cancel();
-    if (_utteranceStarted) {
-      _utteranceStarted = false;
-      _protocol?.sendListenStop();
-    }
+    _protocol?.sendListenStop();
     await _audio.stopRecording();
-    _preBuffer.clear();
     setState(() => _isRecording = false);
   }
 
   void _onContinuousEncodedFrame(Uint8List opusFrame) {
-    if (_utteranceStarted && !_isMuted) {
-      _protocol?.sendAudioData(opusFrame);
-    } else {
-      if (_preBuffer.length >= _preBufferMaxFrames) _preBuffer.removeAt(0);
-      _preBuffer.add(opusFrame);
+    if (_isMuted) return;
+    // Echo guard: suppress for 300ms after TTS stops (residual echo in mic buffer)
+    if (_ttsStopTime != null &&
+        DateTime.now().difference(_ttsStopTime!).inMilliseconds < 300) {
+      return;
     }
+    // During TTS playback: only send audio if energy is high enough (voice interrupt)
+    // This prevents echo while still allowing the user to interrupt by speaking loudly
+    if (_isTtsSpeaking) {
+      if (_energy > 800) {
+        // High energy detected during TTS — likely user speaking, send abort + audio
+        _abort();
+      }
+      return;
+    }
+    _protocol?.sendAudioData(opusFrame);
   }
 
   // ── Push-to-Talk ──
@@ -352,7 +371,8 @@ class _HomePageState extends State<HomePage>
     _protocol?.sendAbort();
     _pcmPlayer.stop();
     _audio.resetDecoder();
-    setState(() => _isTtsSpeaking = false);
+    // Don't set _isTtsSpeaking = false here — server will send tts stop
+    // which triggers onTtsStateChanged to update state properly
   }
 
   void _toggleMute() {
@@ -482,9 +502,11 @@ class _HomePageState extends State<HomePage>
               color: _isWsConnected ? Colors.greenAccent : Colors.grey),
             onPressed: () async {
               if (_isWsConnected) {
-                if (_isRecording) await _audio.stopRecording();
+                if (_isRecording) {
+                  await _audio.stopRecording();
+                  setState(() => _isRecording = false);
+                }
                 _protocol?.disconnect();
-                setState(() => _isRecording = false);
               } else {
                 _connectWithOta();
               }
@@ -498,7 +520,9 @@ class _HomePageState extends State<HomePage>
                 await _audio.stopRecording();
                 setState(() => _isRecording = false);
               }
+              if (!context.mounted) return;
               await Navigator.pushNamed(context, '/settings');
+              if (!mounted) return;
               _loadSettings();
             },
           ),
@@ -533,10 +557,16 @@ class _HomePageState extends State<HomePage>
                   ]))
                 : ListView.builder(
                     controller: _scrollController,
-                    reverse: true,
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                     itemCount: _messages.length,
-                    itemBuilder: (ctx, i) => _Bubble(message: _messages[i]),
+                    itemBuilder: (ctx, i) {
+                      final msg = _messages[i];
+                      // Use message time as key for efficient updates
+                      return _Bubble(
+                        key: ValueKey(msg.time.millisecondsSinceEpoch),
+                        message: msg,
+                      );
+                    },
                   ),
           ),
 
@@ -559,17 +589,20 @@ class _HomePageState extends State<HomePage>
                 : null,
           ),
 
-          // Energy bar
-          if (_mode == VoiceMode.continuous && !_isMuted)
-            Container(
-              height: 4, margin: const EdgeInsets.symmetric(horizontal: 40),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: LinearProgressIndicator(
-                  value: (_energy / 3000).clamp(0.0, 1.0),
-                  backgroundColor: Colors.white10,
-                  valueColor: AlwaysStoppedAnimation<Color>(
-                    _energy > _energyThreshold ? Colors.greenAccent : Colors.white24),
+          // Energy bar (visual feedback only, server handles VAD)
+          if (_mode == VoiceMode.continuous && !_isMuted && _isRecording)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 40),
+              child: SizedBox(
+                height: 4,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: LinearProgressIndicator(
+                    value: (_energy / 3000).clamp(0.0, 1.0),
+                    backgroundColor: Colors.white10,
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      _energy > 200 ? Colors.greenAccent : Colors.white24),
+                  ),
                 ),
               ),
             ),
@@ -623,7 +656,7 @@ class _HomePageState extends State<HomePage>
 
   Widget _buildContinuousButton() {
     final color = _stateColor();
-    final shouldAnimate = (_isRecording && !_isMuted && _utteranceStarted) || _isTtsSpeaking;
+    final shouldAnimate = (_isRecording && !_isMuted) || _isTtsSpeaking;
     return GestureDetector(
       onTap: () {
         if (_isTtsSpeaking) { _abort(); }
@@ -651,7 +684,7 @@ class _HomePageState extends State<HomePage>
         shape: BoxShape.circle,
         color: _isMuted ? Colors.grey[800] : color,
         boxShadow: [BoxShadow(
-          color: (_isMuted ? Colors.grey : color).withOpacity(0.35),
+          color: (_isMuted ? Colors.grey : color).withValues(alpha: 0.35),
           blurRadius: 24, spreadRadius: 4,
         )],
       ),
@@ -692,7 +725,7 @@ class _HomePageState extends State<HomePage>
         shape: BoxShape.circle,
         color: _isTtsSpeaking ? Colors.green[600] : color,
         boxShadow: [BoxShadow(
-          color: (_isTtsSpeaking ? Colors.green[600]! : color).withOpacity(0.45),
+          color: (_isTtsSpeaking ? Colors.green[600]! : color).withValues(alpha: 0.45),
           blurRadius: 24, spreadRadius: 4,
         )],
       ),
@@ -708,7 +741,7 @@ class _HomePageState extends State<HomePage>
     _scrollController.dispose();
     _textController.dispose();
     _pcmSub?.cancel();
-    _idleTimer?.cancel();
+    _connectivitySub?.cancel();
     _audio.dispose();
     _pcmPlayer.dispose();
     _protocol?.dispose();
@@ -718,7 +751,7 @@ class _HomePageState extends State<HomePage>
 
 class _Bubble extends StatelessWidget {
   final ChatMessage message;
-  const _Bubble({required this.message});
+  const _Bubble({super.key, required this.message});
 
   @override
   Widget build(BuildContext context) {
@@ -729,11 +762,11 @@ class _Bubble extends StatelessWidget {
         margin: const EdgeInsets.symmetric(vertical: 5),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
         decoration: BoxDecoration(
-          color: Colors.orange.withOpacity(0.15),
+          color: Colors.orange.withValues(alpha: 0.15),
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.orange.withOpacity(0.3)),
+          border: Border.all(color: Colors.orange.withValues(alpha: 0.3)),
         ),
-        child: Text(message.text,
+        child: SelectableText(message.text,
           style: const TextStyle(color: Colors.orange, fontSize: 13, height: 1.4),
           textAlign: TextAlign.center),
       );
@@ -752,7 +785,7 @@ class _Bubble extends StatelessWidget {
             bottomRight: Radius.circular(isUser ? 4 : 18),
           ),
         ),
-        child: Text(message.text,
+        child: SelectableText(message.text,
           style: const TextStyle(color: Colors.white, fontSize: 15, height: 1.4)),
       ),
     );

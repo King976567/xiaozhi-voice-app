@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -84,12 +85,16 @@ class OtaService {
         'Device-Id': _deviceId!,
         'Client-Id': _clientId!,
         'Content-Type': 'application/json',
+        'User-Agent': 'xiaozhi-voice-app/1.0.0 (${Platform.operatingSystem}; ${Platform.operatingSystemVersion})',
       },
       body: jsonEncode({
-        'board': {'type': 'flutter-app'},
+        'board': {
+          'type': 'flutter-app',
+          'platform': Platform.operatingSystem,
+        },
         'application': {'version': '1.0.0'},
       }),
-    );
+    ).timeout(const Duration(seconds: 10));
 
     if (response.statusCode != 200) {
       throw Exception('OTA 请求失败: HTTP ${response.statusCode}');
